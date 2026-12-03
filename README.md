@@ -141,7 +141,7 @@ corre un experimento**.
 | Suite | Qué comprueba |
 |---|---|
 | `tests/conformance/` | C1–C5: vectores RFC 5869 (HKDF), GCM AES-256, RFC 5903 (ECDH), RFC 6979 (ECDSA); vinculación del transcript; 10⁶ claves sin repetición; pérdidas sin desincronización; replay rechazado al 100 % |
-| `tests/security/` | Canal S2 frente a MITM en el *handshake*, replay, manipulación, *downgrade* a texto plano y suplantación; `pickle` malicioso |
+| `tests/security/` | Observador de red: contenido visible solo en S0; broker comprometido: manipulación aceptada en S0/S1 y rechazada en S2; además, canal S2 frente a MITM en el *handshake*, replay, *downgrade*, suplantación y `pickle` malicioso |
 | `tests/integration/test_faults_docker.py` | Caída y reinicio del broker en las 4 topologías (con el tiempo de detección), nodo muerto o pausado, partición de red, latencia y pérdida con `netem`, cola llena |
 
 ## Resultados en Docker (2026-11-19)

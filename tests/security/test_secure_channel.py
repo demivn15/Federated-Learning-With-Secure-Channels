@@ -3,12 +3,14 @@
 Comprueba el protocolo completo sin RabbitMQ: handshake (iniciado por un extremo y simultáneo), ida y vuelta
 cifrada, difusión, y que se RECHAZAN replay, manipulación, mensajes en claro (downgrade), suplantación de la
 identidad del broker y un MITM que sustituye la clave efímera del HELLO. También la nueva época al reconectar
-(los mensajes de la época anterior siguen siendo descifrables) y la telemetría firmada.
+(los mensajes de la época anterior siguen siendo descifrables), telemetría firmada y la matriz diferencial de
+ataques: observación de S0 frente a TLS S1/S2, y manipulación por broker comprometido en S0/S1 frente a S2.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import time
 from collections import defaultdict
 
@@ -20,8 +22,8 @@ from messaging.security.channel import SecureTransport
 from messaging.security.identity import TRUST_FILE, Identity, TrustStore
 from messaging.security.primitives import CryptoError, encode_point, generate_ephemeral
 from messaging.security.telemetry_sig import TelemetrySigner
-from messaging.transport_amqp import CONTENT_TYPE, Delivery, PublishStats, TransportError
-from scripts.provision_identities import provision_node_identities
+from messaging.transport_amqp import CONTENT_TYPE, Delivery, PublishStats, TransportError, tls_context
+from scripts.provision_identities import provision_broker_tls, provision_node_identities
 
 EXP = "exp-s2"
 NODES = ["CN1", "CN2", "infra"]
@@ -123,6 +125,50 @@ def app_items(broker, recipient):
     return [it for r, it in broker.tap if r == recipient and it[2] not in ("HS_HELLO", "HS_AUTH")]
 
 
+def tls_wire_payload(payload: bytes, tmp_path) -> bytes:
+    paths = provision_broker_tls(tmp_path, sans=("localhost",))
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = server_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    server_ctx.load_cert_chain(str(paths["cert"]), str(paths["key"]))
+    client_ctx = tls_context(str(paths["ca"]))
+    client_ctx.minimum_version = client_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+
+    client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    server_in, server_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = client_ctx.wrap_bio(client_in, client_out, server_hostname="localhost")
+    server = server_ctx.wrap_bio(server_in, server_out, server_side=True)
+
+    def transfer(source, destination):
+        data = source.read()
+        if data:
+            destination.write(data)
+
+    complete = [False, False]
+    for _ in range(8):
+        try:
+            client.do_handshake()
+            complete[0] = True
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            pass
+        transfer(client_out, server_in)
+        try:
+            server.do_handshake()
+            complete[1] = True
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            pass
+        transfer(server_out, client_in)
+        if all(complete):
+            break
+    assert all(complete)
+
+    client.write(payload)
+    wire = client_out.read()
+    assert wire and payload not in wire
+    server_in.write(wire)
+    assert server.read(len(payload)) == payload
+    return wire
+
+
 # ---------------------------------------------------------------------------- funcionamiento
 async def test_handshake_and_encrypted_roundtrip(net):
     broker, make = net
@@ -202,6 +248,70 @@ async def _expect_rejected(t: SecureTransport, timeout=0.5):
     with pytest.raises(asyncio.TimeoutError):
         await t.recv(timeout)
     return t.take_stats()["sec_rejected"]
+
+
+async def test_network_observer_reads_s0_but_not_s1_or_s2(net, tmp_path):
+    broker, make = net
+    marker = b"synthetic-confidential-marker"
+    payload = frame("CN1", "infra", note=marker.decode("ascii"))
+
+    # S0 has no transport protection, so the observer sees the same bytes delivered to the broker.
+    s0_broker = FakeBroker()
+    s0 = FakeTransport(s0_broker, "CN1")
+    await s0.send("infra", payload, "UPDATE")
+    s0_wire = s0_broker.tap[0][1][0]
+    assert s0_wire == payload and marker in s0_wire
+
+    # S1 uses the project's verified TLS client context over a real in-memory TLS 1.2 link.
+    s1_wire = tls_wire_payload(payload, tmp_path)
+    assert marker not in s1_wire
+
+    # S2 is observed at the broker boundary; its E2E envelope hides the application bytes.
+    a, b = await started(make("CN1"), make("infra"))
+    try:
+        await a.send("infra", payload, "UPDATE")
+        assert marker not in app_items(broker, "infra")[0][0]
+        assert (await b.recv(5)).body == payload
+    finally:
+        await stop(a, b)
+
+
+@pytest.mark.parametrize("profile", ["S0", "S1", "S2"])
+async def test_compromised_broker_tampering_succeeds_only_without_s2(profile, net):
+    broker, make = net
+    if profile == "S2":
+        sender, receiver = await started(make("CN1"), make("infra"))
+    else:
+        # This is the broker's application boundary. In S1 TLS ends at the broker,
+        # so a compromised broker can still inspect and modify the delivered frame.
+        sender, receiver = await started(FakeTransport(broker, "CN1"), FakeTransport(broker, "infra"))
+
+    def tamper(recipient, item):
+        body, user, msg_type, content_type = item
+        if recipient != "infra" or msg_type != "UPDATE":
+            return item
+        if profile == "S2":
+            altered = bytearray(body)
+            altered[-1] ^= 1
+            body = bytes(altered)
+        else:
+            header, payload = decode_frame(body)
+            header["round"] = 2
+            body = encode_frame(header, payload)
+        return body, user, msg_type, content_type
+
+    broker.hook = tamper
+    try:
+        await sender.send("infra", frame("CN1", "infra", "UPDATE", round=1), "UPDATE")
+
+        if profile == "S2":
+            assert await _expect_rejected(receiver) == 1
+        else:
+            delivered = await receiver.recv(5)
+            header, _ = decode_frame(delivered.body)
+            assert header["round"] == 2
+    finally:
+        await stop(sender, receiver)
 
 
 async def test_replay_of_captured_message_rejected(net):
